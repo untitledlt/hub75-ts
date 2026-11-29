@@ -139,3 +139,17 @@ yarn build
 ```
 
 `yarn build` compiles the TypeScript sources into `dist/` (with declarations). The build also runs automatically via the `prepare` script so GitHub consumers always receive ready-to-run artifacts.
+
+## Connection recovery
+
+The client reconnects automatically one second after a TCP connection closes,
+including when the initial connection fails. Connection attempts time out after
+10 seconds; stalled writes fail after 3 seconds and reset the socket. TCP
+keep-alive probes help detect silent network failures.
+
+Always handle rejected `send()` / `ping()` promises. Failed batches are not
+replayed because they may have been partially delivered; later sends use the
+new connection. Reconnecting does not restore firmware widgets after a board
+reboot. Call `close()` to stop retries and release the connection.
+
+Offline regression checks: `yarn build && yarn node --test tests/connection.mjs`.

@@ -35,7 +35,9 @@ export const CMD = {
 
 export type CommandId = (typeof CMD)[keyof typeof CMD];
 
-const WRITE_STALL_WARNING_MS = 3000;
+const WRITE_TIMEOUT_MS = 3000;
+const CONNECT_TIMEOUT_MS = 10000;
+const RECONNECT_DELAY_MS = 1000;
 
 export type IntervalPayloadSize = 2 | 4;
 export type RegionBitmapSource = string | Buffer | Iterable<number>;
@@ -52,58 +54,74 @@ export interface HUB75Options {
 }
 
 export class HUB75 {
-  private readonly socket: net.Socket;
-  private readonly ready: Promise<void>;
-  private sendQueue: Promise<void>;
+  private socket!: net.Socket;
+  private ready!: Promise<void>;
+  private sendQueue: Promise<void> = Promise.resolve();
   private pendingFrames: Buffer[] = [];
   private pendingByteLength = 0;
+  private closed = false;
+  private reconnectTimer?: ReturnType<typeof setTimeout>;
+  private cancelConnect?: () => void;
 
-  constructor({ ip, port = 1337, socket }: HUB75Options) {
-    this.socket = socket ?? net.createConnection({ host: ip, port });
-    this.socket.setNoDelay(true);
-    // Detect a silently dead/blackholed path (e.g. a VLAN boundary dropping
-    // packets without an RST) faster than the OS default, instead of hanging
-    // forever with no error.
-    this.socket.setKeepAlive(true, 10_000);
+  constructor(private readonly options: HUB75Options) {
+    this.connect(options.socket);
+  }
 
-    const isPending = this.socket.pending ?? false;
-    this.ready = isPending
-      ? new Promise((resolve, reject) => {
-          const cleanup = () => {
-            this.socket.off('connect', onConnect);
-            this.socket.off('error', onError);
-          };
-          const onConnect = () => {
-            cleanup();
-            console.log(`HUB75 TCP connected to ${ip}:${port}`);
-            resolve();
-          };
-          const onError = (error: Error) => {
-            cleanup();
-            reject(error);
-          };
-          this.socket.once('connect', onConnect);
-          this.socket.once('error', onError);
-        })
-      : Promise.resolve();
+  private connect(suppliedSocket?: net.Socket): void {
+    const { ip, port = 1337 } = this.options;
+    const socket = suppliedSocket ?? net.createConnection({ host: ip, port });
+    this.socket = socket;
+    socket.setNoDelay(true);
+    socket.setKeepAlive(true, 10_000);
 
-    this.ready.catch((error) => {
-      console.error('TCP connection failed', error);
+    this.ready = new Promise<void>((resolve, reject) => {
+      const cleanup = () => {
+        clearTimeout(timeout);
+        socket.off('connect', onConnect);
+        socket.off('error', onError);
+        socket.off('close', onClose);
+        this.cancelConnect = undefined;
+      };
+      const onConnect = () => {
+        cleanup();
+        console.log(`HUB75 TCP connected to ${ip}:${port}`);
+        resolve();
+      };
+      const onError = (error: Error) => {
+        cleanup();
+        reject(error);
+      };
+      const onClose = () => onError(new Error('HUB75 connection closed before connecting'));
+      const timeout = setTimeout(() => {
+        const error = new Error('HUB75 TCP connection timed out');
+        onError(error);
+        socket.destroy(error);
+      }, CONNECT_TIMEOUT_MS);
+      this.cancelConnect = () => onError(new Error('HUB75 client closed'));
+      if (!(socket.pending ?? false)) {
+        cleanup();
+        resolve();
+      } else {
+        socket.once('connect', onConnect);
+        socket.once('error', onError);
+        socket.once('close', onClose);
+      }
     });
-
-    this.socket.on('error', (error) => {
+    // Connection attempts also run when no send is waiting on them.
+    void this.ready.catch(() => {});
+    socket.on('error', (error) => {
       console.error('TCP socket error', error);
+      socket.destroy();
     });
-
-    this.socket.on('close', (hadError) => {
-      console.error(`HUB75 TCP connection closed (hadError=${hadError})`);
+    socket.on('end', () => socket.destroy());
+    socket.on('close', () => {
+      if (this.closed) return;
+      console.error(`HUB75 TCP disconnected; reconnecting in ${RECONNECT_DELAY_MS}ms`);
+      this.reconnectTimer = setTimeout(() => {
+        this.reconnectTimer = undefined;
+        if (!this.closed) this.connect();
+      }, RECONNECT_DELAY_MS);
     });
-
-    this.socket.on('end', () => {
-      console.error('HUB75 TCP connection ended by remote (ESP32 closed the socket)');
-    });
-
-    this.sendQueue = Promise.resolve();
   }
 
   clear() {
@@ -381,7 +399,13 @@ export class HUB75 {
   }
 
   close() {
-    this.socket.end();
+    this.closed = true;
+    clearTimeout(this.reconnectTimer);
+    this.cancelConnect?.();
+    this.pendingFrames = [];
+    this.pendingByteLength = 0;
+    if (this.socket.connecting) this.socket.destroy();
+    else this.socket.end();
   }
 
   private sendCommand(command: Command, awaitSend = false): Promise<void> | void {
@@ -416,41 +440,46 @@ export class HUB75 {
     return task;
   }
 
-  private dispatchFrame(frame: Buffer): Promise<void> {
-    return this.ready.then(
-      () =>
-        new Promise((resolve, reject) => {
-          const onError = (error: Error) => {
+  private async dispatchFrame(frame: Buffer): Promise<void> {
+    if (this.closed) throw new Error('HUB75 client closed');
+    const socket = this.socket;
+    await this.ready;
+    if (this.closed || socket.destroyed || !socket.writable) {
+      throw new Error('HUB75 TCP socket is not connected');
+    }
+    await new Promise<void>((resolve, reject) => {
+      const cleanup = () => {
+        clearTimeout(watchdog);
+        socket.off('error', onError);
+        socket.off('close', onClose);
+      };
+      const onError = (error: Error) => {
+        cleanup();
+        reject(error);
+      };
+      const onClose = () => onError(new Error('HUB75 TCP socket closed during write'));
+      const watchdog = setTimeout(() => {
+        const error = new Error(`HUB75 TCP write timed out after ${WRITE_TIMEOUT_MS}ms`);
+        onError(error);
+        socket.destroy(error);
+      }, WRITE_TIMEOUT_MS);
+      socket.once('error', onError);
+      socket.once('close', onClose);
+      try {
+        socket.write(frame, (error) => {
+          if (error) {
+            onError(error);
+            socket.destroy(error);
+          } else {
             cleanup();
-            reject(error);
-          };
-          const cleanup = () => {
-            this.socket.off('error', onError);
-            clearTimeout(watchdog);
-          };
-          // A write that never completes (no error, no callback) usually means
-          // the path to the ESP32 is silently dropping packets rather than
-          // refusing the connection outright — flag it instead of hanging
-          // every subsequent command behind it with no log output.
-          const watchdog = setTimeout(() => {
-            console.error(
-              `HUB75 TCP write stalled for >${WRITE_STALL_WARNING_MS}ms ` +
-                `(cmd=0x${frame[0]?.toString(16).padStart(2, '0')}, ${frame.length} bytes) — ` +
-                'socket appears hung, possibly a dropped/blackholed network path'
-            );
-          }, WRITE_STALL_WARNING_MS);
-          this.socket.once('error', onError);
-          try {
-            this.socket.write(frame, () => {
-              cleanup();
-              resolve();
-            });
-          } catch (error) {
-            cleanup();
-            reject(error as Error);
+            resolve();
           }
-        })
-    );
+        });
+      } catch (error) {
+        onError(error as Error);
+        socket.destroy();
+      }
+    });
   }
 
   private encodePayload(payload?: CommandPayload) {

@@ -43,12 +43,17 @@ export interface HUB75Options {
     socket?: net.Socket;
 }
 export declare class HUB75 {
-    private readonly socket;
-    private readonly ready;
+    private readonly options;
+    private socket;
+    private ready;
     private sendQueue;
     private pendingFrames;
     private pendingByteLength;
-    constructor({ ip, port, socket }: HUB75Options);
+    private closed;
+    private reconnectTimer?;
+    private cancelConnect?;
+    constructor(options: HUB75Options);
+    private connect;
     clear(): void;
     /** No-op keep-alive; refreshes the firmware's idle timer without drawing anything. */
     ping(): Promise<void>;
