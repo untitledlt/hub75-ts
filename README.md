@@ -24,6 +24,28 @@ await api.send();
 
 When installed as a dependency a `hub75` binary is also available (`npx hub75 ...`).
 
+### Panel fonts, two-color scrolling and alarm text
+
+These need the firmware with commands `0x32`, `0x43` and `0x76`. Older firmware ignores them.
+
+```ts
+import { FONT, HUB75, textWidth } from 'hub75-ts';
+
+api.setFont(FONT.PANEL_DIGITS);
+api.setCursor(62 - textWidth('+3°', FONT.PANEL_DIGITS), 1); // right-aligned
+api.print('+3°');
+api.clockLargeStart(6, 51, [63, 143, 91]);
+api.scrollRichStart({
+  x: 10, y: 40, w: 52, h: 8,
+  segments: [
+    { text: 'Paper Harbour - ', color: [232, 118, 74] },
+    { text: 'Slow Tide', color: [255, 210, 181] },
+  ],
+});
+api.alarmStart(500, ['ALARM', 'Hallway', 'door open']);
+await api.send();
+```
+
 ## CLI
 
 Run any firmware command from the shell (either via `npx hub75` or `yarn tsx src/index.ts` during development):
@@ -53,6 +75,8 @@ Supported commands mirror the firmware table:
 - `print text...`
 - `clock-start x y size [bgR bgG bgB]`
 - `clock-stop`
+- `clock-large-start x y secR secG secB`
+- `alarm-start intervalMs title [line...]` (quote lines with spaces; stop with `police-stop`)
 - `region-bitmap x y w h bitmap|@path` (bitmap is `w*h` zeros/ones, whitespace ignored)
 - `region-bitmap-8bit x y w h pixels` (pixels is a JSON array of `w*h` RGB332 bytes or `@path`)
 - `batch <json | @path>` (send multiple commands in one TCP batch)

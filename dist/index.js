@@ -72,6 +72,13 @@ const handlers = {
         }
         api.clockStart(byte(x, 'x'), byte(y, 'y'), numberArg(size, 'size'), bg);
     },
+    'clock-large-start': (args) => {
+        if (args.length !== 5) {
+            throw new Error('clock-large-start requires x y secR secG secB');
+        }
+        const [x, y, r, g, b] = args;
+        api.clockLargeStart(byte(x, 'x'), byte(y, 'y'), [byte(r, 'r'), byte(g, 'g'), byte(b, 'b')]);
+    },
     'clock-stop': () => api.clockStop(),
     'progress-start': (args) => {
         if (args.length < 5) {
@@ -88,6 +95,9 @@ const handlers = {
         }
         const payloadBytes = parseIntervalPayloadWidth(bytesArg);
         api.policeStart(numberArg(interval, 'interval'), payloadBytes);
+    },
+    'alarm-start': ([interval, ...lines]) => {
+        api.alarmStart(numberArg(interval, 'interval'), lines);
     },
     'police-stop': () => api.policeStop(),
     'region-bitmap': (args) => {
@@ -471,6 +481,7 @@ Commands: clear, set-color r g b, set-cursor x y, set-text-size size, set-text-w
 fill-screen r g b, set-brightness level, set-font fontId, draw-line x0 y0 x1 y1, draw-rect x y w h,
 fill-rect x y w h, text-block x y w h size text..., scroll-text-start x y w h size speed [bgR bgG bgB] text...,
 scroll-text-stop, print text..., clock-start x y size [bgR bgG bgB], clock-stop,
+clock-large-start x y secR secG secB, alarm-start intervalMs title [line...],
 progress-start x y w h intervalMs [payloadBytes], progress-stop, police-start intervalMs [payloadBytes],
 police-stop, region-bitmap x y w h bitmap, region-bitmap-8bit x y w h pixels, invalid [bytes], batch <json|@file>, help.
 

@@ -18,15 +18,18 @@ export const CMD = {
   PRINT: 0x20,
   CLOCK_START: 0x30,
   CLOCK_STOP: 0x31,
+  CLOCK_LARGE_START: 0x32,
   SCROLL_TEXT_START: 0x40,
   SCROLL_TEXT_STOP: 0x41,
   TEXT_BLOCK: 0x42,
+  SCROLL_RICH_START: 0x43,
   FRAMEBUFFER_CHUNK: 0x50,
   FRAMEBUFFER_FLUSH: 0x51,
   FRAMEBUFFER_CLEAR: 0x52,
   PING: 0x61,
   REGION_BITMAP: 0x74,
   REGION_BITMAP_8BIT: 0x75,
+  ALARM_START: 0x76,
   POLICE_START: 0x70,
   POLICE_STOP: 0x71,
   PROGRESS_START: 0x72,
@@ -34,6 +37,48 @@ export const CMD = {
 } as const;
 
 export type CommandId = (typeof CMD)[keyof typeof CMD];
+
+/** Font ids for setFont() and scrollRichStart(). */
+export const FONT = {
+  DEFAULT: 0,
+  TOM_THUMB: 1,
+  ORG_01: 2,
+  FREE_SANS_9: 3,
+  FREE_SANS_12: 4,
+  PICOPIXEL: 5,
+  FREE_MONO_BOLD_12: 6,
+  /** 7x12 digits and `+ - . : °` */
+  PANEL_DIGITS: 7,
+  /** 3x5 labels */
+  PANEL_TINY: 8,
+  /** 5x7, proportional */
+  PANEL_TEXT: 9,
+} as const;
+
+export type Color = [number, number, number];
+
+export interface ScrollSegment {
+  text: string;
+  color: Color;
+}
+
+export interface ScrollRichOptions {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  /** Defaults to FONT.PANEL_TEXT. */
+  font?: number;
+  size?: number;
+  /** Higher is faster; the firmware moves one pixel every 200 / speed ms. */
+  speed?: number;
+  /** How long the text waits before it moves, up to 25500 ms. */
+  holdMs?: number;
+  segments: ScrollSegment[];
+}
+
+const MAX_PAYLOAD = 0xff;
+const DEGREE = 0xb0;
 
 const WRITE_TIMEOUT_MS = 3000;
 const CONNECT_TIMEOUT_MS = 10000;
@@ -59,6 +104,7 @@ export class HUB75 {
   private sendQueue: Promise<void> = Promise.resolve();
   private pendingFrames: Buffer[] = [];
   private pendingByteLength = 0;
+  private font = 0;
   private closed = false;
   private reconnectTimer?: ReturnType<typeof setTimeout>;
   private cancelConnect?: () => void;
@@ -160,7 +206,8 @@ export class HUB75 {
   }
 
   setFont(fontId: number) {
-    this.sendCommand({ id: CMD.SET_FONT, payload: [clampByte(fontId)] });
+    this.font = clampByte(fontId);
+    this.sendCommand({ id: CMD.SET_FONT, payload: [this.font] });
   }
 
   drawLine(x0: number, y0: number, x1: number, y1: number) {
@@ -176,7 +223,7 @@ export class HUB75 {
   }
 
   print(text: string | Buffer) {
-    const payload = this.encodeTextPayload(text);
+    const payload = this.encodeTextPayload(text, this.font);
     this.sendCommand({ id: CMD.PRINT, payload });
   }
 
@@ -191,6 +238,14 @@ export class HUB75 {
     this.sendCommand({ id: CMD.CLOCK_START, payload });
   }
 
+  /** 52x12 clock: large HH:MM in the current color, small seconds beside it. */
+  clockLargeStart(x: number, y: number, secondsColor: Color, bgColor?: Color) {
+    this.sendCommand({
+      id: CMD.CLOCK_LARGE_START,
+      payload: [x, y, ...secondsColor, ...(bgColor ?? [])],
+    });
+  }
+
   clockStop() {
     this.sendCommand({ id: CMD.CLOCK_STOP });
   }
@@ -198,6 +253,21 @@ export class HUB75 {
   policeStart(intervalMs: number, payloadBytes?: IntervalPayloadSize) {
     const payload = createIntervalPayload(intervalMs, payloadBytes);
     this.sendCommand({ id: CMD.POLICE_START, payload });
+  }
+
+  /**
+   * Flashes blue/red like policeStart(), with white text that stays on screen.
+   * The first line is the title, up to four small lines follow. Stop it with
+   * policeStop().
+   */
+  alarmStart(intervalMs: number, lines: string[]) {
+    const text = sanitizeText(lines.map((line) => line.replace(/\s+/g, ' ').trim()).join('\n'));
+    if (!text.trim()) {
+      throw new Error('alarmStart requires text');
+    }
+    const interval = createIntervalPayload(Math.min(intervalMs, 0xffff), 2);
+    const body = Buffer.from(text, 'ascii').subarray(0, MAX_PAYLOAD - interval.length);
+    this.sendCommand({ id: CMD.ALARM_START, payload: Buffer.concat([interval, body]) });
   }
 
   policeStop() {
@@ -269,6 +339,29 @@ export class HUB75 {
       id: CMD.SCROLL_TEXT_START,
       payload: Buffer.concat([header, body]),
     });
+  }
+
+  /**
+   * Marquee with several colors in one line. Text that fits stays still. Text
+   * beyond the protocol's 255-byte limit is cut off. Stop it with
+   * scrollTextStop().
+   */
+  scrollRichStart(options: ScrollRichOptions) {
+    const { x, y, w, h, font = FONT.PANEL_TEXT, size = 1, speed = 4, holdMs = 1500 } = options;
+    const parts: Buffer[] = [
+      Buffer.from([x, y, w, h, font, Math.max(1, size), Math.max(1, speed), holdMs / 100].map(clampByte)),
+    ];
+    let room = MAX_PAYLOAD - parts[0].length;
+    for (const { text, color } of options.segments) {
+      const body = this.encodeTextPayload(text, font).subarray(0, Math.max(0, room - 4));
+      if (body.length === 0) continue;
+      parts.push(Buffer.from([...color.map(clampByte), body.length]), body);
+      room -= 4 + body.length;
+    }
+    if (parts.length === 1) {
+      throw new Error('scrollRichStart requires text');
+    }
+    this.sendCommand({ id: CMD.SCROLL_RICH_START, payload: Buffer.concat(parts) });
   }
 
   scrollTextStop() {
@@ -495,13 +588,52 @@ export class HUB75 {
     return Buffer.from(bytes);
   }
 
-  private encodeTextPayload(text: string | Buffer) {
+  private encodeTextPayload(text: string | Buffer, font = 0) {
     if (Buffer.isBuffer(text)) {
       return text;
     }
-    const ascii = sanitizeText(text);
-    return Buffer.from(ascii, 'ascii');
+    // Only the panel fonts have a degree sign; elsewhere it is dropped.
+    const ascii = font >= FONT.PANEL_DIGITS ? sanitizeKeepingDegree(text) : sanitizeText(text);
+    return Buffer.from(ascii, 'latin1');
   }
+}
+
+function sanitizeKeepingDegree(text: string) {
+  return text.split('\u00b0').map(sanitizeText).join(String.fromCharCode(DEGREE));
+}
+
+// Advance of each glyph from 0x20 to 0x7E, then of the degree sign. Must match
+// include/PanelFonts.h in hub75-esp32.
+const ADVANCES: Record<number, [string, number]> = {
+  [FONT.PANEL_DIGITS]: [
+    '50000000000807409999999999400000000000000000000000000000000000000000000000000000000000000000000',
+    6,
+  ],
+  [FONT.PANEL_TINY]: [
+    '30000400000404244444444444200000044444444244444444444446444000000444444442444644444444464440000',
+    3,
+  ],
+  [FONT.PANEL_TEXT]: [
+    '42466662446634266466666666235656666666666466666666666666666464664666665664554666666666666664246',
+    4,
+  ],
+};
+
+/** Width in pixels of text in one of the panel fonts, or in the default font. */
+export function textWidth(text: string, font: number = FONT.PANEL_TEXT, size = 1) {
+  const table = ADVANCES[font];
+  if (!table && font !== FONT.DEFAULT) {
+    throw new Error(`textWidth does not know font ${font}`);
+  }
+  let width = 0;
+  let spacing = 0;
+  for (const char of table ? sanitizeKeepingDegree(text) : sanitizeText(text)) {
+    const code = char.charCodeAt(0);
+    const advance = !table ? 6 : code === DEGREE ? table[1] : Number(table[0][code - 0x20] ?? 0);
+    width += advance;
+    if (advance > 0) spacing = font === FONT.PANEL_DIGITS ? 2 : 1;
+  }
+  return (width - spacing) * size;
 }
 
 function clampByte(value: number) {
